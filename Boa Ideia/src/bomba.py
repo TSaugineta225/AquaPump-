@@ -92,6 +92,8 @@ class Bomba:
         self._P: Optional[np.ndarray] = None
         self._eta: Optional[np.ndarray] = None
         self._npsh_r: Optional[np.ndarray] = None
+        self.origem_dados = {"H": None, "P": None, "eta": None, "npsh_r": None}
+        self.avisos_dados: list[str] = []
         # Mantém-se o nome _coef para reduzir o impacto nas integrações antigas.
         # Os valores são agora interpoladores PCHIP, não coeficientes polinomiais.
         self._coef = {"H": None, "P": None, "eta": None, "npsh": None}
@@ -137,6 +139,30 @@ class Bomba:
 
         self._Q, self._H = q, h
         self._P, self._eta, self._npsh_r = p, e, n
+        self.avisos_dados = []
+        if p is not None and e is not None:
+            valid = np.isfinite(p) & np.isfinite(e) & (p > 1e-12) & (q > 1e-12)
+            eta_from_power = np.divide(
+                self.rho * self.g * q * h, p,
+                out=np.full_like(q, np.nan, dtype=float), where=valid,
+            )
+            if np.any(valid & (eta_from_power > 1.02)):
+                raise BombaError(
+                    "A potência no eixo introduzida implica rendimento superior a 102% em alguns pontos. "
+                    "Confirme se a potência é absorvida no eixo e se as unidades estão correctas."
+                )
+            compare = valid & np.isfinite(eta_from_power)
+            if np.any(compare) and np.nanmax(np.abs(eta_from_power[compare] - e[compare])) > 0.08:
+                self.avisos_dados.append(
+                    "As curvas P(Q) e η(Q) diferem mais de 8 pontos percentuais em alguns pontos. "
+                    "Confirme a potência absorvida no eixo, o rendimento e as unidades."
+                )
+        self.origem_dados = {
+            "H": "fabricante",
+            "P": "fabricante" if p is not None else ("derivada_do_rendimento" if e is not None else None),
+            "eta": "fabricante" if e is not None else ("derivada_da_potencia" if p is not None else None),
+            "npsh_r": "fabricante" if n is not None else None,
+        }
         self._completar_grandezas()
         if ajustar:
             self.ajustar_curvas()
@@ -230,11 +256,7 @@ class Bomba:
         return self._avaliar("npsh", Q)
 
     def Q_de_H(self, H_alvo):
-        """Inverte H(Q); exige uma curva de altura monotonicamente decrescente.
-
-        Fora da faixa de altura medida, devolve o caudal de extremidade mais
-        próximo, sem extrapolar a curva do fabricante.
-        """
+        """Inverte H(Q) somente dentro da faixa de altura medida pelo fabricante."""
         if self._Q is None:
             raise BombaError("Bomba sem dados definidos.")
         scalar = np.ndim(H_alvo) == 0
@@ -255,9 +277,13 @@ class Bomba:
         q_up = q_dense[::-1]
         h_unique, first = np.unique(h_up, return_index=True)
         q_unique = q_up[first]
-        result = np.interp(h_targets, h_unique, q_unique)
-        result = np.where(h_targets >= h_unique[-1], self.Q_min(), result)
-        result = np.where(h_targets <= h_unique[0], self.Q_max(), result)
+        tolerance = max(1e-9, float(np.max(np.abs(h_unique))) * 1e-9)
+        if np.any(h_targets < h_unique[0] - tolerance) or np.any(h_targets > h_unique[-1] + tolerance):
+            raise BombaError(
+                f"Altura fora da curva medida de '{self.nome}': intervalo válido "
+                f"[{h_unique[0]:.6g}, {h_unique[-1]:.6g}] m. Não é permitida extrapolação."
+            )
+        result = np.interp(np.clip(h_targets, h_unique[0], h_unique[-1]), h_unique, q_unique)
         return float(result[0]) if scalar else result
 
     def Q_min(self) -> float:
@@ -343,6 +369,7 @@ class Bomba:
         eta2 = None if self._eta is None else self._eta.copy()
         npsh2 = None if self._npsh_r is None else self._npsh_r * r**2
         nova.definir_dados(q2, h2, P=p2, eta=eta2, npsh_r=npsh2)
+        nova.origem_dados = dict(self.origem_dados)
         return nova
 
     def npsh_disponivel(

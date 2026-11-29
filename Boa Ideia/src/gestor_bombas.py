@@ -538,8 +538,8 @@ class GestorBombas(QObject):
     ) -> None:
         if H_geometrico is not None:
             valor = float(H_geometrico)
-            if not np.isfinite(valor) or valor < 0:
-                raise ValueError("A altura geométrica deve ser finita e não negativa.")
+            if not np.isfinite(valor):
+                raise ValueError("A altura estática líquida deve ser finita.")
             self.H_geometrico = valor
         if diametro_m is not None:
             valor = float(diametro_m)
@@ -884,8 +884,8 @@ class GestorBombas(QObject):
         comprimento = float(sistema.get("comprimento_m", 100.0))
         diametro = float(sistema.get("diametro_m", 0.05))
         tempo = float(sistema.get("tempo_funcionamento_h", 24.0))
-        if not np.isfinite(h_geo) or h_geo < 0:
-            raise ValueError("Altura geométrica inválida no projecto.")
+        if not np.isfinite(h_geo):
+            raise ValueError("Altura estática líquida inválida no projecto.")
         if not np.isfinite(comprimento) or comprimento < 0:
             raise ValueError("Comprimento inválido no projecto.")
         if not np.isfinite(diametro) or diametro <= 0:

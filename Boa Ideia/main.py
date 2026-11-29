@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QAbstractItemView, QPushButton
 )
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
 # ================== Bibliotecas Externas ==================
@@ -48,7 +48,8 @@ from src.historico import HistoricoManager
 from src.gestor_database import GestorDatabase
 from src.Observações import Observacoes
 from src.web_channel import (
-    Dados, Altura_Geometrica, Dimensao_Tubulacao, Acessorios_sistema
+    Dados, Altura_Geometrica, Dimensao_Tubulacao, Acessorios_sistema,
+    CurvasBombasChannel
 )
 
 # ================== Importacoes Locais (Calculos) ==================
@@ -57,6 +58,7 @@ from calculos.curvas_bomba import Grafico
 from calculos.unidades import ConversorUnidades
 from calculos.dimensionamento_tubulação import Tubulacao
 from src.modelo_hidraulico import ModeloHidraulico, ErroModeloHidraulico
+from src.interface_aquapump import AquaPumpWebPage, aplicar_estilo_interface, aplicar_estilo_grafico
 
 # Os modelos de bombas são importados de forma diferida na inicialização do
 # módulo de associações, para que a aplicação base continue a abrir mesmo
@@ -86,12 +88,18 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
         self._ui_container = QWidget(self)
         self.setupUi(self._ui_container)
         self.setCentralWidget(self._ui_container)
+        aplicar_estilo_interface(self)
         self.exportar_csv.setText("Exportar Excel")
         self._historico_path = None
         self.modelo_hidraulico_dados = None
         self.modelo_hidraulico_resultado = None
         self.modelo_hidraulico_erro = None
         self.modelo_hidraulico_perfil = None
+        self._modelo_hidraulico_pendente = None
+        self._modelo_hidraulico_timer = QTimer(self)
+        self._modelo_hidraulico_timer.setSingleShot(True)
+        self._modelo_hidraulico_timer.setInterval(90)
+        self._modelo_hidraulico_timer.timeout.connect(self._processar_modelo_hidraulico_pendente)
 
         # ================== INICIALIZAÇÃO DE ATRIBUTOS ==================
         
@@ -214,6 +222,9 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
         self.altura_geometrica_channel = Altura_Geometrica()
         self.comprimento_tubulacao_channel = Dimensao_Tubulacao()
         self.acessorios_channel = Acessorios_sistema()
+        self.curvas_bombas_channel = CurvasBombasChannel()
+        self.curvas_bombas_channel.solicitar_dados.connect(self.publicar_curvas_bombas)
+        self._payload_curvas_bombas_ultimo = None
         self.acessorios_channel.modelo.connect(self.receber_modelo_hidraulico)
         self.altura_geometrica_channel.altura_recebida.connect(self.receber_altura)
         self.comprimento_tubulacao_channel.comprimento_recebido.connect(self.receber_comprimento)
@@ -221,19 +232,36 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
 
         # Configuração do WebChannel
         self._canal = QWebChannel()
-        self.page = QWebEnginePage(self)
+        self.page = AquaPumpWebPage(self)
         self.view.setPage(self.page)
         self.page.setWebChannel(self._canal)
+        settings = self.page.settings()
+        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
+        self.page.loadFinished.connect(self._diagnosticar_carregamento_mapa)
 
-        # Registro de objetos no canal
+        # Registar todos os objectos antes de carregar o HTML/JavaScript.
         self._canal.registerObject("altura", self.altura_geometrica_channel)
         self._canal.registerObject("comprimento", self.comprimento_tubulacao_channel)
         self._canal.registerObject("acessorios", self.acessorios_channel)
+        self._canal.registerObject("curvas_bombas", self.curvas_bombas_channel)
 
-        # Configuração do mapa
         self.mapinha = Mapa()
-        self.page.setHtml(self.mapinha.html_code)
+        self.page.setHtml(self.mapinha.html_code, QUrl("file:///"))
         self.icone_2.view().setMinimumWidth(60)
+
+    def _diagnosticar_carregamento_mapa(self, sucesso):
+        """Verifica o carregamento do documento, Leaflet e ponte QWebChannel."""
+        if not sucesso:
+            logger.error("O documento do mapa falhou ao carregar no QtWebEngine.")
+            return
+        self.page.runJavaScript(
+            "({leaflet:typeof L!=='undefined', bridge:typeof QWebChannel!=='undefined', charts:typeof Chart!=='undefined', ready:!!window.aquapumpReady})",
+            lambda result: logger.info("Estado do mapa QtWebEngine: %s", result)
+        )
+        # A página pode concluir o carregamento antes de o JS ligar o QWebChannel;
+        # o método solicitar() volta a pedir estes dados depois da ligação.
+        QTimer.singleShot(250, self.publicar_curvas_bombas)
 
     def _configurar_rede(self):
         """Configura o gerenciador de rede para download de imagens."""
@@ -243,6 +271,9 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
 
     def _configurar_conexoes(self):
         """Configura todas as conexões de sinais da interface."""
+        # Os canais do mapa são ligados directamente em _configurar_webengine.
+        # Desactivar o antigo conector legado que esperava acessorios_channel.lista.
+        ConexoesUI._conectar_mapa = lambda _self: None
         self.conexoes = ConexoesUI(
             parent=self, menu=self.menu, animacoes=self.animações, configuracoes=self.config
         )
@@ -252,24 +283,24 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
         self.menu.menu_selecao_graficos = self._menu_selecao_graficos_completo
 
     def _inicializar_graficos(self):
-        """Inicializa os quatro gráficos actuais e os dois de associação."""
-        self.grafico_altura = Grafico()
-        self.grafico_potencia = Grafico()
-        self.grafico_rendimento = Grafico()
-        self.grafico_npsh = Grafico()
-        self.grafico_serie = Grafico()
-        self.grafico_paralelo = Grafico()
+        """Cria cartões de acesso aos gráficos JavaScript e mantém figuras ocultas para PDF."""
+        self.grafico_altura = Grafico(self)
+        self.grafico_potencia = Grafico(self)
+        self.grafico_rendimento = Grafico(self)
+        self.grafico_npsh = Grafico(self)
+        self.grafico_serie = Grafico(self)
+        self.grafico_paralelo = Grafico(self)
 
-        destinos = (
-            (self.altura, self.grafico_altura),
-            (self.potencia, self.grafico_potencia),
-            (self.rendimento, self.grafico_rendimento),
-            (self.npsh_2, self.grafico_npsh),
-            (self.serie, self.grafico_serie),
-            (self.paralelo, self.grafico_paralelo),
-        )
-
-        for container, grafico in destinos:
+        self._grafico_page_ids = {
+            "altura": (self.altura, self.grafico_altura, "Curva H × Q", "Altura manométrica em função da vazão."),
+            "potencia": (self.potencia, self.grafico_potencia, "Curva P × Q", "Potência absorvida no eixo, segundo os dados fornecidos."),
+            "rendimento": (self.rendimento, self.grafico_rendimento, "Rendimento × Q", "Rendimento informado pelo fabricante ou derivado de P e H."),
+            "npsh": (self.npsh_2, self.grafico_npsh, "NPSHr × Q", "NPSH requerido por bomba; não é um valor equivalente do conjunto."),
+            "serie": (self.serie, self.grafico_serie, "Associação em série", "Comparação das bombas individuais com as curvas combinadas em série."),
+            "paralelo": (self.paralelo, self.grafico_paralelo, "Associação em paralelo", "Comparação das bombas individuais com as curvas combinadas em paralelo."),
+        }
+        for key, (container, grafico, titulo, descricao) in self._grafico_page_ids.items():
+            grafico.hide()  # utilizado apenas quando se gera o PDF; não é um gráfico visível da UI
             layout = container.layout()
             if layout is None:
                 layout = QVBoxLayout(container)
@@ -277,11 +308,22 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
                 while layout.count():
                     item = layout.takeAt(0)
                     widget = item.widget()
-                    if widget is not None:
+                    if widget is not None and widget is not grafico:
                         widget.deleteLater()
-            layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(0)
-            layout.addWidget(grafico)
+            layout.setContentsMargins(18, 18, 18, 18)
+            layout.setSpacing(10)
+            label = QLabel(f"<b>{titulo}</b><br>{descricao}<br><br>Este gráfico é renderizado no painel interactivo do mapa, com zoom, legendas e pontos de operação.")
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setObjectName(f"label_grafico_{key}")
+            abrir = QPushButton("Abrir gráfico interactivo no mapa")
+            abrir.setObjectName(f"btn_abrir_grafico_{key}")
+            abrir.setProperty("uiRole", "primary")
+            abrir.clicked.connect(lambda checked=False, chart_key=key: self._abrir_grafico_bomba_js(chart_key))
+            layout.addStretch(1)
+            layout.addWidget(label)
+            layout.addWidget(abrir, 0, Qt.AlignmentFlag.AlignHCenter)
+            layout.addStretch(1)
 
     def _inicializar_gestor_bombas(self):
         """Liga o motor de associação aos dois espaços de gráfico existentes.
@@ -302,14 +344,15 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
                 construir_graficos=False,
                 conectar_sinais=False,
             )
-            self.gestor_bombas.graficos = {
-                "serie": self.grafico_serie,
-                "paralelo": self.grafico_paralelo,
-            }
+            # Os seis gráficos são agora renderizados na página JavaScript.
+            # O Matplotlib permanece oculto apenas para exportação PDF.
+            self.gestor_bombas.graficos = {}
+            self.gestor_bombas.atualizar_graficos = self.atualizar_graficos_curvas
             self.acessorios_lista = []
             self._acessorios_gestor_sincronizados = None
             self._criar_controlos_gestor_bombas()
             self._sincronizar_gestor_bombas()
+            self.atualizar_graficos_curvas()
         except Exception as exc:
             self.gestor_bombas = None
             self._BombaModel = None
@@ -330,20 +373,28 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             return
 
         self.btn_adicionar_bomba = QPushButton("Adicionar bomba", self.janela_graficos)
+        self.btn_adicionar_bomba.setObjectName("btn_adicionar_bomba")
+        self.btn_adicionar_bomba.setProperty("uiRole", "primary")
         self.btn_adicionar_bomba.setToolTip(
             "Introduzir os pontos das curvas fornecidas pelo fabricante"
         )
         self.btn_associar_bombas = QPushButton("Associar bombas", self.janela_graficos)
+        self.btn_associar_bombas.setObjectName("btn_associar_bombas")
+        self.btn_associar_bombas.setProperty("uiRole", "primary")
         self.btn_associar_bombas.setToolTip(
             "Seleccionar duas ou mais bombas e criar uma associação em série ou paralelo"
         )
+        self.btn_gerir_bombas = QPushButton("Gerir bombas", self.janela_graficos)
+        self.btn_gerir_bombas.setObjectName("btn_gerir_bombas")
+        self.btn_gerir_bombas.setToolTip("Consultar e remover bombas registadas no projecto")
         self.btn_adicionar_bomba.clicked.connect(self._adicionar_bomba_ui)
         self.btn_associar_bombas.clicked.connect(self._criar_associacao_ui)
+        self.btn_gerir_bombas.clicked.connect(self._gerir_bombas_ui)
 
-        # O layout tem: título, espaçador e botão de selecção de gráficos.
-        # Inserimos os novos controlos antes do espaçador.
+        # Os botões ficam antes do espaçador existente no cabeçalho.
         layout.insertWidget(1, self.btn_adicionar_bomba)
         layout.insertWidget(2, self.btn_associar_bombas)
+        layout.insertWidget(3, self.btn_gerir_bombas)
 
     def _menu_selecao_graficos_completo(self):
         """Menu para as seis páginas que já existem em Ui_main.py."""
@@ -367,6 +418,18 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
     def _selecionar_pagina_grafico(self, indice: int, titulo: str):
         self.label_2.setText(titulo)
         self.stackedWidget_3.setCurrentIndex(indice)
+        chaves = ("altura", "potencia", "rendimento", "npsh", "serie", "paralelo")
+        if 0 <= indice < len(chaves):
+            self._abrir_grafico_bomba_js(chaves[indice])
+
+    def _abrir_grafico_bomba_js(self, chave: str = "altura"):
+        """Abre e selecciona o gráfico correspondente dentro do WebEngine."""
+        if not getattr(self, "page", None):
+            return
+        chave_json = json.dumps(str(chave))
+        self.page.runJavaScript(
+            f"if(window.mostrar_grafico_bomba)window.mostrar_grafico_bomba({chave_json});"
+        )
 
     @staticmethod
     def _ler_lista_numerica(texto: str, nome: str, obrigatoria: bool = True):
@@ -407,11 +470,13 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             "rpm": QLineEdit("3500"),
             "q": QLineEdit(),
             "h": QLineEdit(),
+            "p": QLineEdit(),
             "eta": QLineEdit(),
             "npsh": QLineEdit(),
         }
         campos["q"].setPlaceholderText("0; 5; 10; 15; 20  (m³/h)")
         campos["h"].setPlaceholderText("40; 38; 34; 27; 15  (m)")
+        campos["p"].setPlaceholderText("0,8; 1,0; 1,4; 1,7; 1,9  (kW) — opcional")
         campos["eta"].setPlaceholderText("0; 35; 55; 68; 45  (%) — opcional")
         campos["npsh"].setPlaceholderText("1,5; 1,8; 2,4; 3,5; 5  (m) — opcional")
         campos["nome"].setPlaceholderText("Fabricante / modelo")
@@ -420,12 +485,15 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
         formulario.addRow("Rotação (rpm):", campos["rpm"])
         formulario.addRow("Caudais (m³/h):", campos["q"])
         formulario.addRow("Alturas (m):", campos["h"])
+        formulario.addRow("Potência absorvida no eixo (kW):", campos["p"])
         formulario.addRow("Rendimento (%):", campos["eta"])
         formulario.addRow("NPSH requerido (m):", campos["npsh"])
         raiz.addLayout(formulario)
         nota = QLabel(
-            "Introduza os pontos na mesma ordem. Use ponto e vírgula ou espaços "
-            "como separador. A vazão é convertida internamente para m³/s."
+            "Introduza os pontos na mesma ordem e na mesma quantidade. A potência deve ser a potência "
+            "absorvida no eixo (não a potência eléctrica nominal do motor). Se a potência não for "
+            "fornecida, pode ser estimada a partir do rendimento; se o rendimento não for fornecido, "
+            "pode ser calculado a partir da potência. A vazão é convertida internamente para m³/s."
         )
         nota.setWordWrap(True)
         raiz.addWidget(nota)
@@ -447,6 +515,9 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             rpm = float(texto_rpm.replace(",", ".")) if texto_rpm else None
             caudais = self._ler_lista_numerica(campos["q"].text(), "caudais")
             alturas = self._ler_lista_numerica(campos["h"].text(), "alturas")
+            potencias_kw = self._ler_lista_numerica(
+                campos["p"].text(), "potências", obrigatoria=False
+            )
             rendimentos = self._ler_lista_numerica(
                 campos["eta"].text(), "rendimentos", obrigatoria=False
             )
@@ -458,10 +529,12 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             bomba.definir_dados(
                 Q=caudais / 3600.0,
                 H=alturas,
+                P=None if potencias_kw is None else potencias_kw * 1000.0,
                 eta=rendimentos,
                 npsh_r=npsh,
             )
             self.gestor_bombas.adicionar_bomba(bomba)
+            self.atualizar_graficos_curvas()
             QMessageBox.information(
                 self, "Bomba adicionada", f"A curva de '{nome}' foi adicionada ao projecto."
             )
@@ -469,39 +542,83 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             QMessageBox.warning(self, "Dados da bomba inválidos", str(exc))
 
     def _criar_associacao_ui(self):
-        """Cria uma associação simples a partir das bombas já introduzidas."""
-        if self.gestor_bombas is None:
+        """Cria associações seleccionando bombas ou subconjuntos já registados."""
+        gestor = getattr(self, "gestor_bombas", None)
+        if gestor is None:
             QMessageBox.warning(self, "Associação", "O gestor de bombas não está disponível.")
             return
-        if len(self.gestor_bombas.bombas) < 2:
+        if len(gestor.bombas) < 2:
             QMessageBox.information(
-                self,
-                "Associar bombas",
-                "Introduza pelo menos duas bombas com as respectivas curvas antes de criar uma associação.",
+                self, "Associar bombas",
+                "Introduza pelo menos duas bombas com curvas de fabricante antes de criar uma associação."
             )
             return
 
         dialogo = QDialog(self)
-        dialogo.setWindowTitle("Criar associação de bombas")
-        dialogo.setMinimumWidth(380)
+        dialogo.setWindowTitle("Configurar associação hidráulica")
+        dialogo.setMinimumSize(580, 560)
         raiz = QVBoxLayout(dialogo)
         formulario = QFormLayout()
         nome = QLineEdit("Associação personalizada")
         tipo = QComboBox()
-        tipo.addItem("Série", "serie")
-        tipo.addItem("Paralelo", "paralelo")
-        formulario.addRow("Nome:", nome)
-        formulario.addRow("Tipo:", tipo)
+        tipo.addItem("Em série — mesma vazão", "serie")
+        tipo.addItem("Em paralelo — mesma altura", "paralelo")
+        formulario.addRow("Nome do conjunto:", nome)
+        formulario.addRow("Configuração:", tipo)
         raiz.addLayout(formulario)
+
+        explicacao = QLabel()
+        explicacao.setWordWrap(True)
+        explicacao.setObjectName("associationExplanation")
+        raiz.addWidget(explicacao)
 
         lista = QListWidget()
         lista.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
-        for indice, bomba in enumerate(self.gestor_bombas.bombas):
-            item = QListWidgetItem(f"{indice + 1}. {bomba.nome}")
-            item.setData(Qt.ItemDataRole.UserRole, indice)
+        lista.setAlternatingRowColors(True)
+        raiz.addWidget(QLabel("Seleccione os elementos que formam este conjunto:"))
+        for indice, bomba in enumerate(gestor.bombas):
+            qmax = float(bomba.Q_max()) * 3600.0
+            try:
+                h0_text = f"{float(bomba.H_shutoff()):.1f} m"
+                shutoff_ok = True
+            except Exception:
+                h0_text = "não disponível (sem ponto Q=0)"
+                shutoff_ok = False
+            item = QListWidgetItem(
+                f"BOMBA · {bomba.nome}    |    Qmáx {qmax:.2f} m³/h    |    H₀ {h0_text}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, ("bomba", indice))
+            if not shutoff_ok:
+                item.setToolTip("Esta bomba não pode participar numa associação em paralelo sem ponto de fecho medido Q=0.")
             lista.addItem(item)
-        raiz.addWidget(QLabel("Seleccione duas ou mais bombas:"))
-        raiz.addWidget(lista)
+
+        # Grupos manuais podem ser reutilizados em associações aninhadas.
+        # As duas associações automáticas são excluídas para evitar duplicações
+        # e escolhas ambíguas entre o conjunto automático e o personalizado.
+        automaticas = {"Série (todas)", "Paralelo (todas)"}
+        for nome_assoc, associacao in gestor.associacoes.items():
+            if nome_assoc in automaticas:
+                continue
+            tipo_assoc = "série" if associacao.tipo == "serie" else "paralelo"
+            item = QListWidgetItem(f"SUBCONJUNTO · {nome_assoc}    |    {tipo_assoc}")
+            item.setData(Qt.ItemDataRole.UserRole, ("associacao", nome_assoc))
+            lista.addItem(item)
+
+        def actualizar_explicacao(*_):
+            if tipo.currentData() == "serie":
+                explicacao.setText(
+                    "SÉRIE — todas as bombas recebem o mesmo caudal; as alturas manométricas somam-se. "
+                    "A faixa válida é a intersecção dos intervalos de caudal das curvas. "
+                    "É adequada quando se pretende aumentar a altura disponível."
+                )
+            else:
+                explicacao.setText(
+                    "PARALELO — todas as bombas trabalham à mesma altura manométrica; os caudais dos ramos somam-se. "
+                    "Cada bomba tem de incluir o ponto de fecho Q=0 e uma curva H(Q) decrescente. "
+                    "O modelo assume válvula de retenção em cada ramo e não extrapola fora da faixa medida."
+                )
+        tipo.currentIndexChanged.connect(actualizar_explicacao)
+        actualizar_explicacao()
 
         botoes = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -509,29 +626,122 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
         botoes.accepted.connect(dialogo.accept)
         botoes.rejected.connect(dialogo.reject)
         raiz.addWidget(botoes)
-
         if dialogo.exec() != QDialog.DialogCode.Accepted:
             return
 
         try:
-            indices = [item.data(Qt.ItemDataRole.UserRole) for item in lista.selectedItems()]
-            if len(indices) < 2:
-                raise ValueError("Seleccione pelo menos duas bombas.")
+            seleccionados = [item.data(Qt.ItemDataRole.UserRole) for item in lista.selectedItems()]
+            if len(seleccionados) < 2:
+                raise ValueError("Seleccione pelo menos dois elementos.")
             nome_associacao = nome.text().strip()
             if not nome_associacao:
                 raise ValueError("Indique um nome para a associação.")
+            refs = [indice if tipo_ref == "bomba" else nome_ref for tipo_ref, nome_ref in seleccionados]
             tipo_associacao = tipo.currentData()
-            self.gestor_bombas.criar_associacao(
-                nome_associacao, tipo_associacao, indices
-            )
+            self.gestor_bombas.criar_associacao(nome_associacao, tipo_associacao, refs)
+            self.atualizar_graficos_curvas()
             pagina = 4 if tipo_associacao == "serie" else 5
             titulo = "Associação em Série" if pagina == 4 else "Associação em Paralelo"
             self._selecionar_pagina_grafico(pagina, titulo)
             QMessageBox.information(
-                self, "Associação criada", f"'{nome_associacao}' foi criada com sucesso."
+                self, "Associação criada", f"'{nome_associacao}' foi criada e validada com as curvas disponíveis."
             )
         except Exception as exc:
             QMessageBox.warning(self, "Não foi possível associar", str(exc))
+
+    def _gerir_bombas_ui(self):
+        """Lista bombas e associações registadas e permite remover uma bomba."""
+        gestor = getattr(self, "gestor_bombas", None)
+        if gestor is None:
+            QMessageBox.warning(self, "Gestão de bombas", "O gestor de bombas não está disponível.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Bombas registadas no projecto")
+        dialog.setMinimumSize(560, 430)
+        root = QVBoxLayout(dialog)
+        root.addWidget(QLabel("Curvas de fabricante introduzidas"))
+        pump_list = QListWidget()
+
+        def refresh_list():
+            pump_list.clear()
+            for index, pump in enumerate(gestor.bombas):
+                q_max_value = getattr(pump, "Q_max", 0.0)
+                h0_value = getattr(pump, "H_shutoff", 0.0)
+                q_bep_value = getattr(pump, "Q_bep", 0.0)
+                q_max = float(q_max_value() if callable(q_max_value) else q_max_value or 0.0) * 3600.0
+                try:
+                    h0 = float(h0_value() if callable(h0_value) else h0_value or 0.0)
+                    h0_text = f"{h0:.2f} m"
+                except Exception:
+                    h0_text = "não disponível"
+                q_bep_raw = q_bep_value() if callable(q_bep_value) else q_bep_value
+                q_bep = float(q_bep_raw or 0.0) * 3600.0
+                item = QListWidgetItem(
+                    f"{index + 1}. {pump.nome}    ·    Qmáx {q_max:.2f} m³/h    ·    "
+                    f"H₀ {h0_text}    ·    Q(BEP) {q_bep:.2f} m³/h"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, index)
+                pump_list.addItem(item)
+            if not gestor.bombas:
+                pump_list.addItem(QListWidgetItem("Nenhuma bomba registada."))
+
+        refresh_list()
+        root.addWidget(pump_list, 1)
+        root.addWidget(QLabel("Associações existentes"))
+        assoc_list = QListWidget()
+
+        def refresh_associations():
+            assoc_list.clear()
+            for name, association in gestor.associacoes.items():
+                assoc_list.addItem(f"{name}  ·  {'Série' if association.tipo == 'serie' else 'Paralelo'}")
+            if not gestor.associacoes:
+                assoc_list.addItem("Nenhuma associação criada.")
+
+        refresh_associations()
+        root.addWidget(assoc_list)
+
+        controls = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        remove_button = controls.addButton("Remover bomba seleccionada", QDialogButtonBox.ButtonRole.ActionRole)
+        remove_button.setEnabled(bool(gestor.bombas))
+        controls.rejected.connect(dialog.reject)
+        controls.accepted.connect(dialog.accept)
+        close_button = controls.button(QDialogButtonBox.StandardButton.Close)
+        if close_button is not None:
+            close_button.clicked.connect(dialog.accept)
+        remove_button.clicked.connect(lambda: self._remover_bomba_seleccionada(
+            gestor, pump_list, refresh_list, refresh_associations, remove_button, dialog
+        ))
+        root.addWidget(controls)
+        dialog.exec()
+
+    def _remover_bomba_seleccionada(
+        self, gestor, pump_list, refresh_list, refresh_associations, remove_button, dialog
+    ):
+        item = pump_list.currentItem()
+        if item is None or item.data(Qt.ItemDataRole.UserRole) is None:
+            QMessageBox.information(dialog, "Remover bomba", "Seleccione uma bomba válida na lista.")
+            return
+        index = int(item.data(Qt.ItemDataRole.UserRole))
+        name = gestor.bombas[index].nome
+        answer = QMessageBox.question(
+            dialog, "Confirmar remoção",
+            f"Remover '{name}'? As associações que dependem desta bomba também serão removidas."
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            gestor.remover_bomba(index)
+            refresh_list()
+            refresh_associations()
+            remove_button.setEnabled(bool(gestor.bombas))
+            self.atualizar_graficos_curvas()
+            if not gestor.bombas:
+                for grafico in (self.grafico_altura, self.grafico_potencia, self.grafico_rendimento,
+                                self.grafico_npsh, self.grafico_serie, self.grafico_paralelo):
+                    grafico.limpar()
+            QMessageBox.information(dialog, "Gestão de bombas", f"'{name}' foi removida.")
+        except Exception as exc:
+            QMessageBox.warning(dialog, "Não foi possível remover", str(exc))
 
     def _sincronizar_gestor_bombas(self):
         """Mantém a curva do sistema das associações alinhada com o dimensionamento.
@@ -555,7 +765,7 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             return
         try:
             parametros = {}
-            altura = max(0.0, float(self.altura_geometrica_val))
+            altura = float(self.altura_geometrica_val)
             comprimento = max(0.0, float(self.comprimento_tubulacao_val))
             if not np.isclose(gestor.H_geometrico, altura):
                 parametros["H_geometrico"] = altura
@@ -718,6 +928,50 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             logger.info("Perfil hidráulico ainda não disponível: %s", exc)
             self.page.runJavaScript("window.limpar_perfil_hidraulico && window.limpar_perfil_hidraulico();")
 
+    @staticmethod
+    def _enriquecer_diametros_resultado(modelo, resultado):
+        """Distingue DN comercial do diâmetro interno efectivamente usado."""
+        if not isinstance(modelo, dict) or not isinstance(resultado, dict):
+            return resultado
+        pipes = modelo.get("pipes") or modelo.get("tubulacoes") or []
+        by_id = {str(p.get("id")): p for p in pipes if isinstance(p, dict)}
+        avisos = list(resultado.get("avisos", []) or [])
+        assumidos = []
+        for troco in resultado.get("trocos", []) or []:
+            pipe = by_id.get(str(troco.get("id")), {})
+            nominal = pipe.get("diametro_dn", pipe.get("dn"))
+            interno_informado = pipe.get("diametro_interno_mm")
+            if interno_informado is None or str(interno_informado).strip() == "":
+                interno_usado = nominal
+                assumido = True
+                assumidos.append(str(troco.get("id")))
+            else:
+                interno_usado = interno_informado
+                assumido = False
+            if interno_usado is not None:
+                interno_usado = float(interno_usado)
+            troco["diametro_nominal_mm"] = None if nominal is None else float(nominal)
+            troco["diametro_interno_mm"] = interno_usado
+            troco["diametro_interno_assumido_mm"] = interno_usado  # compatibilidade
+            troco["diametro_interno_assumido"] = assumido
+        if assumidos:
+            avisos.append(
+                "O DN foi usado como aproximação do diâmetro interno nos troços: "
+                + ", ".join(assumidos)
+                + ". Introduza o diâmetro interno real da ficha técnica para melhorar a precisão."
+            )
+        resultado["avisos"] = list(dict.fromkeys(avisos))
+        resultado["nota_diametros"] = (
+            "Foram usados diâmetros internos introduzidos pelo utilizador."
+            if not assumidos else
+            "Em alguns troços, o DN comercial foi usado como aproximação do diâmetro interno."
+        )
+        resultado["nota"] = (
+            resultado["nota_diametros"]
+            + " O solver desta versão calcula apenas uma linha hidráulica aberta em série."
+        )
+        return resultado
+
     def _calcular_perdas_esquema_hidraulico(self):
         """Calcula a linha principal por troços com DN e material próprios.
 
@@ -736,6 +990,7 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             material_darcy_padrao=self.darcy.currentText(),
             material_hazen_padrao=self.hazen_will.currentText(),
         )
+        resultado = self._enriquecer_diametros_resultado(modelo, resultado)
         self.modelo_hidraulico_resultado = resultado
         self.modelo_hidraulico_erro = None
         self._enviar_perfil_hidraulico_js(resultado)
@@ -757,11 +1012,11 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             self.perdas_resul.setText(f"0.000 {self.comprimento_box.currentText()}")
             self.label_18.setText(f"{self.altura_geometrica_val:.3f} {self.comprimento_box.currentText()}")
             self.label_19.setText(f"0.000 {self.potencia_box.currentText()}")
+            self._sincronizar_gestor_bombas()
             try:
                 self.atualizar_graficos_curvas()
             except Exception as exc:
                 logger.warning("Erro ao actualizar gráficos com valores mínimos: %s", exc)
-            self._sincronizar_gestor_bombas()
             return
 
         if not hasattr(self, "perdas") or (not modelo_ativo and self.diametro_tubulacao <= 1e-6):
@@ -810,6 +1065,9 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             )
             logger.info("Perdas totais calculadas: %.6f m", self.perdas_totais)
             self.calcular_altura_manometrica()
+            # Sincronizar primeiro: a curva do sistema tem de usar o diâmetro,
+            # tempo, materiais e acessórios acabados de recalcular.
+            self._sincronizar_gestor_bombas()
             self.atualizar_graficos_curvas()
 
         except (ErroModeloHidraulico, ValueError, TypeError, AttributeError, ZeroDivisionError) as exc:
@@ -839,7 +1097,7 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
 
     @Slot('QVariant')
     def receber_modelo_hidraulico(self, modelo):
-        """Recebe o esquema completo do editor SVG via QWebChannel."""
+        """Recebe o modelo do mapa e agrupa actualizações rápidas em lote."""
         if not isinstance(modelo, dict):
             logger.warning("O editor enviou um modelo hidráulico num formato inválido.")
             return
@@ -848,13 +1106,22 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
         if not isinstance(pipes, list) or not isinstance(components, list):
             logger.warning("O modelo hidráulico contém listas inválidas.")
             return
+        self._modelo_hidraulico_pendente = modelo
+        self._modelo_hidraulico_timer.start(90)
+
+    def _processar_modelo_hidraulico_pendente(self):
+        """Aplica a última versão recebida, evitando recálculos a cada pixel arrastado."""
+        modelo = self._modelo_hidraulico_pendente
+        self._modelo_hidraulico_pendente = None
+        if not isinstance(modelo, dict):
+            return
         self.modelo_hidraulico_dados = modelo
-        self.acessorios_lista = list(components)
+        self.acessorios_lista = list(modelo.get("components", []))
         if hasattr(self, "perdas"):
             try:
                 self.perdas.definir_acessorios_lista(self.acessorios_lista)
             except Exception as exc:
-                logger.warning("Não foi possível sincronizar acessórios no cálculo legado: %s", exc)
+                logger.warning("Não foi possível sincronizar acessórios: %s", exc)
         self.recalcular_sistema_completo()
 
     @Slot(list)
@@ -896,140 +1163,460 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
 
     # ================== MÉTODOS DE GRÁFICOS ==================
 
+    @staticmethod
+    def _pontos_grafico(q, y, label, color, kind="curve"):
+        q_values = np.asarray(q, dtype=float).reshape(-1)
+        y_values = np.asarray(y, dtype=float).reshape(-1)
+        count = min(q_values.size, y_values.size)
+        data = []
+        for x, value in zip(q_values[:count], y_values[:count]):
+            if np.isfinite(x) and np.isfinite(value):
+                data.append({"x": float(x) * 3600.0, "y": float(value)})
+        if len(data) < 1:
+            return None
+        return {"label": str(label), "color": str(color), "kind": kind, "data": data}
+
+    def _obter_curva_sistema_para_bombas(self, q_max_m3s: float):
+        """Devolve uma função H(Q) a partir do mapa ou do dimensionador simples."""
+        modelo = getattr(self, "modelo_hidraulico_dados", None)
+        if isinstance(modelo, dict) and modelo.get("pipes"):
+            altura_geo = float(self.altura_geometrica_val)
+            if not np.isfinite(altura_geo):
+                raise ValueError("A altura geométrica deve ser um valor finito.")
+            metodo = "darcy" if self.radioButton_10.isChecked() else "hazen"
+            material_darcy = self.darcy.currentText().strip() or None
+            material_hazen = self.hazen_will.currentText().strip() or None
+            q_max = max(float(q_max_m3s), 1e-6)
+            q_axis = np.linspace(0.0, q_max, 241)
+            h_axis = np.empty_like(q_axis)
+            h_axis[0] = altura_geo
+            for index, q in enumerate(q_axis[1:], start=1):
+                result = ModeloHidraulico.calcular(
+                    modelo=modelo,
+                    vazao_m3s=float(q),
+                    metodo=metodo,
+                    material_darcy_padrao=material_darcy,
+                    material_hazen_padrao=material_hazen,
+                )
+                result = self._enriquecer_diametros_resultado(modelo, result)
+                h_axis[index] = altura_geo + float(result["perdas_totais_m"])
+            if not np.all(np.isfinite(h_axis)):
+                raise ValueError("O modelo do mapa produziu valores não finitos na curva do sistema.")
+            tolerancia = max(1e-8, float(np.max(np.abs(h_axis))) * 1e-7)
+            if np.any(np.diff(h_axis) < -tolerancia):
+                raise ValueError("A curva do sistema não é crescente com o caudal. Verifique diâmetros, materiais e acessórios.")
+            return lambda q: float(np.interp(float(q), q_axis, h_axis)), q_axis, h_axis
+
+        gestor = getattr(self, "gestor_bombas", None)
+        if gestor is not None:
+            try:
+                comprimento = float(getattr(gestor, "comprimento_m", 0.0) or 0.0)
+                h_estatica = float(getattr(gestor, "H_geometrico", 0.0) or 0.0)
+                acessorios = list(getattr(self, "acessorios_lista", []) or [])
+                diametro = float(getattr(getattr(gestor, "perdas", None), "diametro_m", 0.0) or 0.0)
+                if abs(h_estatica) <= 1e-9 and comprimento <= 1e-9 and not acessorios:
+                    raise ValueError(
+                        "Defina o desnível estático ou desenhe/introduza uma conduta "
+                        "com comprimento antes de calcular a curva do sistema."
+                    )
+                if comprimento > 1e-9 and diametro <= 0:
+                    raise ValueError("O sistema simples precisa de um diâmetro positivo.")
+                h_fn = gestor._H_sistema_fn()
+                q_axis = np.linspace(0.0, max(float(q_max_m3s), 1e-6), 241)
+                h_axis = np.asarray([float(h_fn(float(q))) for q in q_axis], dtype=float)
+                if np.all(np.isfinite(h_axis)):
+                    return h_fn, q_axis, h_axis
+            except Exception as exc:
+                logger.info("Curva do sistema indisponível no dimensionador simples: %s", exc)
+        raise ValueError("Não existe informação suficiente para construir a curva do sistema.")
+
+    @staticmethod
+    def _origem_grandeza(elemento, grandeza: str) -> str:
+        """Indica se a grandeza vem do fabricante ou foi derivada pelo modelo."""
+        origem = getattr(elemento, "origem_dados", None)
+        if isinstance(origem, dict) and origem.get(grandeza):
+            return str(origem[grandeza])
+        filhos = getattr(elemento, "elementos", None)
+        if filhos:
+            origens = [MainWindow._origem_grandeza(filho, grandeza) for filho in filhos]
+            if any("derivada" in valor for valor in origens):
+                return "derivada"
+            if origens and all(valor == "fabricante" for valor in origens):
+                return "fabricante"
+        return "desconhecida"
+
+    def _construir_payload_curvas_bombas(self) -> dict:
+        """Prepara curvas, ponto de projecto e pontos de operação para Chart.js.
+
+        A curva do sistema é independente do catálogo: pode ser apresentada
+        antes de registar qualquer bomba. Quando existem curvas de bombas, os
+        pontos de funcionamento são encontrados numericamente pela intersecção
+        H_bomba(Q) = H_sistema(Q), sem extrapolar dados do fabricante.
+        """
+        gestor = getattr(self, "gestor_bombas", None)
+        pumps = list(getattr(gestor, "bombas", []) or []) if gestor else []
+        associations = list(getattr(gestor, "associacoes", {}).items()) if gestor else []
+        warnings = list(getattr(gestor, "avisos_associacoes", []) or []) if gestor else []
+        resultado_hidraulico = getattr(self, "modelo_hidraulico_resultado", None)
+        if isinstance(resultado_hidraulico, dict):
+            warnings.extend(resultado_hidraulico.get("avisos", []) or [])
+
+        payload = {
+            "summary": {"bombas": len(pumps), "associacoes": len(associations)},
+            "charts": {
+                "altura": {"datasets": [], "empty": "Ainda não existe uma curva do sistema calculável."},
+                "potencia": {"datasets": [], "empty": "A potência no eixo não foi fornecida para as bombas."},
+                "rendimento": {"datasets": [], "empty": "Não foram fornecidos dados de rendimento."},
+                "npsh": {"datasets": [], "empty": "Não foram fornecidas curvas NPSHr por bomba."},
+                "serie": {"datasets": [], "empty": "Ainda não existe uma associação em série válida."},
+                "paralelo": {"datasets": [], "empty": "Ainda não existe uma associação em paralelo válida."},
+            },
+            "warnings": [],
+            "empty_reason": None,
+            "design_point": None,
+            "operating_points": [],
+            "operation_failures": [],
+        }
+
+        for pump in pumps:
+            for aviso in getattr(pump, "avisos_dados", []) or []:
+                warnings.append(f"{pump.nome}: {aviso}")
+        for name, association in associations:
+            for aviso in getattr(association, "avisos", []) or []:
+                warnings.append(f"{name}: {aviso}")
+
+        colors = ("#1769aa", "#e07a32", "#188a78", "#8b62aa", "#c14b55", "#718096", "#b18a22", "#3983a5")
+        entities = []
+        for index, pump in enumerate(pumps):
+            entities.append((pump, "bomba", index, str(pump.nome), colors[index % len(colors)]))
+        valid_associations = []
+        for index, (name, association) in enumerate(associations):
+            valid_associations.append((association, association.tipo, index, str(name)))
+            entities.append((association, association.tipo, index, str(name), colors[(index + len(pumps)) % len(colors)]))
+
+        # O caudal de projecto define a escala inicial dos gráficos mesmo antes
+        # de se conhecer a bomba. A escala não é uma hipótese de desempenho: é
+        # apenas o intervalo apresentado para a curva calculada do sistema.
+        try:
+            q_design = float(getattr(self, "vazao", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            q_design = 0.0
+        if not np.isfinite(q_design) or q_design < 0:
+            q_design = 0.0
+            warnings.append("O caudal de projecto não é válido; não foi possível marcar o ponto de projecto.")
+
+        q_limits = []
+        for element, *_ in entities:
+            try:
+                qv = float(element.Q_max())
+                if np.isfinite(qv) and qv > 0:
+                    q_limits.append(qv)
+            except Exception:
+                pass
+        q_catalog_max = max(q_limits, default=0.0)
+        q_display_max = max(q_catalog_max, q_design * 1.5)
+
+        system_fn = None
+        system_curve = None
+        if q_display_max > 0:
+            try:
+                # O pequeno acréscimo no domínio garante que o ponto de projecto
+                # fica dentro da curva mesmo quando coincide com o caudal informado.
+                q_display_max = max(q_display_max, q_design * 1.05)
+                system_fn, q_system, h_system = self._obter_curva_sistema_para_bombas(q_display_max)
+                system_curve = self._pontos_grafico(
+                    q_system, h_system, "Curva do sistema", "#263746", "system"
+                )
+                if system_curve:
+                    payload["charts"]["altura"]["datasets"].append(system_curve)
+                    # As comparações de série/paralelo recebem a mesma curva
+                    # de resistência quando houver elementos para a comparar.
+                    if any(kind == "serie" for _, kind, *_ in valid_associations):
+                        payload["charts"]["serie"]["datasets"].append(system_curve)
+                    if any(kind == "paralelo" for _, kind, *_ in valid_associations):
+                        payload["charts"]["paralelo"]["datasets"].append(system_curve)
+            except Exception as exc:
+                warnings.append(f"Curva do sistema não apresentada: {exc}")
+
+        # Ponto de projecto: requisito do sistema (Q de projecto, H do sistema),
+        # independente da existência de qualquer bomba no catálogo.
+        if system_fn is not None and q_design > 0:
+            try:
+                h_design = float(system_fn(q_design))
+                if not np.isfinite(h_design):
+                    raise ValueError("A altura calculada não é finita.")
+                rho = None
+                for source in (getattr(self, "perdas", None), getattr(gestor, "perdas", None), (pumps[0] if pumps else None), gestor):
+                    candidate = getattr(source, "rho", None) if source is not None else None
+                    try:
+                        candidate = float(candidate)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(candidate) and candidate > 0:
+                        rho = candidate
+                        break
+                if rho is None:
+                    rho = 998.2  # aproximação de água; identificada como tal no payload
+                    rho_source = "aproximação para água a temperatura ambiente"
+                else:
+                    rho_source = "propriedade do fluido carregada pelo motor"
+                p_hyd = rho * 9.80665 * q_design * h_design
+                payload["design_point"] = {
+                    "Q_m3s": q_design,
+                    "Q_m3h": q_design * 3600.0,
+                    "H_m": h_design,
+                    "P_hidraulica_W": p_hyd if h_design > 0 else None,
+                    "rho_kgm3": rho,
+                    "rho_origem": rho_source,
+                    "tipo": "ponto_de_projecto",
+                }
+                design_marker = self._pontos_grafico(
+                    [q_design], [h_design], "Ponto de projecto", "#d58b20", "design"
+                )
+                if design_marker:
+                    payload["charts"]["altura"]["datasets"].append(design_marker)
+                    if any(kind == "serie" for _, kind, *_ in valid_associations):
+                        payload["charts"]["serie"]["datasets"].append(design_marker)
+                    if any(kind == "paralelo" for _, kind, *_ in valid_associations):
+                        payload["charts"]["paralelo"]["datasets"].append(design_marker)
+                if h_design <= 0:
+                    warnings.append(
+                        "A altura líquida requerida no ponto de projecto é nula ou negativa. "
+                        "Verifique se o desnível disponível permite escoamento por gravidade."
+                    )
+            except Exception as exc:
+                warnings.append(f"Ponto de projecto indisponível: {exc}")
+
+        # Sem bombas, a curva do sistema continua a ser um resultado útil:
+        # permite definir o dever hidráulico antes de escolher um equipamento.
+        if not entities:
+            if system_curve:
+                payload["empty_reason"] = (
+                    "Curva do sistema calculada. Ainda não existem bombas registadas; "
+                    "use o ponto de projecto como requisito para a selecção posterior."
+                )
+            else:
+                payload["empty_reason"] = (
+                    "Introduza um caudal de projecto e defina o sistema hidráulico "
+                    "para calcular a curva de resistência antes de seleccionar a bomba."
+                )
+            payload["warnings"] = list(dict.fromkeys(str(w) for w in warnings if w))
+            return payload
+
+        # Curvas e pontos individuais ou combinados. A associação usa exactamente
+        # o mesmo H_sistema(Q); não se estima uma curva de catálogo para o conjunto.
+        for element, type_, index, name, color in entities:
+            try:
+                curve = element.curva(240)
+            except Exception as exc:
+                warnings.append(f"Curva de '{name}' ignorada: {exc}")
+                continue
+
+            q = np.asarray(curve.get("Q", []), dtype=float)
+            h = np.asarray(curve.get("H", []), dtype=float)
+            dataset_h = self._pontos_grafico(q, h, name, color)
+            if dataset_h:
+                payload["charts"]["altura"]["datasets"].append(dataset_h)
+                if type_ == "serie":
+                    payload["charts"]["serie"]["datasets"].append(dataset_h)
+                elif type_ == "paralelo":
+                    payload["charts"]["paralelo"]["datasets"].append(dataset_h)
+                elif type_ == "bomba":
+                    if any(kind == "serie" for _, kind, *_ in valid_associations):
+                        payload["charts"]["serie"]["datasets"].append(dataset_h)
+                    if any(kind == "paralelo" for _, kind, *_ in valid_associations):
+                        payload["charts"]["paralelo"]["datasets"].append(dataset_h)
+
+            if "P" in curve:
+                origem_p = self._origem_grandeza(element, "P")
+                label_p = name if origem_p == "fabricante" else f"{name} · potência derivada"
+                dataset_p = self._pontos_grafico(q, np.asarray(curve["P"], dtype=float) / 1000.0, label_p, color)
+                if dataset_p:
+                    payload["charts"]["potencia"]["datasets"].append(dataset_p)
+            if "eta" in curve:
+                origem_eta = self._origem_grandeza(element, "eta")
+                label_eta = name if origem_eta == "fabricante" else f"{name} · rendimento derivado"
+                dataset_eta = self._pontos_grafico(q, np.asarray(curve["eta"], dtype=float) * 100.0, label_eta, color)
+                if dataset_eta:
+                    payload["charts"]["rendimento"]["datasets"].append(dataset_eta)
+            if type_ == "bomba" and "npsh_r" in curve:
+                dataset_n = self._pontos_grafico(q, np.asarray(curve["npsh_r"], dtype=float), name, color)
+                if dataset_n:
+                    payload["charts"]["npsh"]["datasets"].append(dataset_n)
+
+            if system_fn is None:
+                payload["operation_failures"].append({
+                    "name": name, "type": type_,
+                    "reason": "A curva do sistema não pôde ser construída com os dados do projecto."
+                })
+                continue
+
+            try:
+                op = element.ponto_operacao(system_fn)
+                q_op = float(op["Q"])
+                h_op = float(op["H"])
+                op_map = {"Q": q_op, "H": h_op}
+                for key in ("P", "eta", "npsh_r"):
+                    if op.get(key) is not None and np.isfinite(float(op[key])):
+                        op_map[key] = float(op[key])
+
+                # Condições por bomba física: em paralelo, Q é repartido por ramo;
+                # em série, todas as bombas recebem o caudal do conjunto.
+                branches = []
+                if type_ in {"serie", "paralelo"} and hasattr(element, "condicoes_por_bomba"):
+                    try:
+                        branches = element.condicoes_por_bomba(q_op)
+                    except Exception as branch_exc:
+                        warnings.append(f"Não foi possível decompor os ramos de '{name}': {branch_exc}")
+
+                q_delta = None
+                if q_design > 0:
+                    q_delta = (q_op - q_design) / q_design * 100.0
+                operation = {
+                    "name": name,
+                    "type": type_,
+                    "mode": type_ if type_ in {"serie", "paralelo"} else "individual",
+                    "Q_m3s": q_op,
+                    "Q_m3h": q_op * 3600.0,
+                    "H_m": h_op,
+                    "P_shaft_W": op_map.get("P"),
+                    "P_shaft_kW": op_map.get("P", np.nan) / 1000.0 if "P" in op_map else None,
+                    "eta_fraction": op_map.get("eta"),
+                    "eta_percent": op_map.get("eta", np.nan) * 100.0 if "eta" in op_map else None,
+                    # NPSHr não é uma grandeza agregada válida para o conjunto.
+                    # Nas associações é apresentado individualmente por ramo.
+                    "NPSHr_m": op_map.get("npsh_r") if type_ == "bomba" else None,
+                    "deviation_Q_design_percent": q_delta,
+                    "branches": branches,
+                    "warnings": list(op.get("avisos", []) or []),
+                }
+                payload["operating_points"].append(operation)
+
+                # Marcadores no plano H×Q.
+                op_h = self._pontos_grafico([q_op], [h_op], f"Operação · {name}", color, "operation")
+                if op_h:
+                    payload["charts"]["altura"]["datasets"].append(op_h)
+                    if type_ == "serie": payload["charts"]["serie"]["datasets"].append(op_h)
+                    elif type_ == "paralelo": payload["charts"]["paralelo"]["datasets"].append(op_h)
+                    elif type_ == "bomba":
+                        if any(kind == "serie" for _, kind, *_ in valid_associations):
+                            payload["charts"]["serie"]["datasets"].append(op_h)
+                        if any(kind == "paralelo" for _, kind, *_ in valid_associations):
+                            payload["charts"]["paralelo"]["datasets"].append(op_h)
+
+                if "P" in op_map:
+                    marker = self._pontos_grafico([q_op], [op_map["P"] / 1000.0], f"Operação · {name}", color, "operation")
+                    if marker: payload["charts"]["potencia"]["datasets"].append(marker)
+                if "eta" in op_map:
+                    marker = self._pontos_grafico([q_op], [op_map["eta"] * 100.0], f"Operação · {name}", color, "operation")
+                    if marker: payload["charts"]["rendimento"]["datasets"].append(marker)
+
+                if type_ == "bomba" and "npsh_r" in op_map:
+                    marker = self._pontos_grafico([q_op], [op_map["npsh_r"]], f"Operação · {name}", color, "operation")
+                    if marker: payload["charts"]["npsh"]["datasets"].append(marker)
+
+                if type_ in {"serie", "paralelo"}:
+                    pump_colors = {str(p.nome): colors[i % len(colors)] for i, p in enumerate(pumps)}
+                    for branch in branches:
+                        if branch.get("NPSHr") is None:
+                            continue
+                        branch_name = str(branch.get("nome", "Bomba do conjunto"))
+                        base_name = branch_name.split(" · ramo")[0]
+                        marker = self._pontos_grafico(
+                            [branch["Q"]], [branch["NPSHr"]],
+                            f"Operação {name} · {branch_name}",
+                            pump_colors.get(base_name, color), "operation"
+                        )
+                        if marker: payload["charts"]["npsh"]["datasets"].append(marker)
+            except Exception as exc:
+                payload["operation_failures"].append({
+                    "name": name, "type": type_, "reason": str(exc)
+                })
+                warnings.append(f"Ponto de funcionamento de '{name}' indisponível: {exc}")
+
+        payload["warnings"] = list(dict.fromkeys(str(w) for w in warnings if w))
+        payload["summary"]["associacoes"] = len(valid_associations)
+        if payload["operating_points"]:
+            payload["summary"]["pontos_calculados"] = len(payload["operating_points"])
+        if not any(chart["datasets"] for chart in payload["charts"].values()):
+            payload["empty_reason"] = "Não há dados suficientes para apresentar curvas. Verifique o projecto e as curvas fornecidas."
+        elif not payload["operating_points"] and payload["operation_failures"]:
+            payload["empty_reason"] = "As curvas foram apresentadas, mas não foi encontrada intersecção válida com a curva do sistema."
+        return payload
+
+    def publicar_curvas_bombas(self):
+        """Publica o último conjunto de curvas através do QWebChannel."""
+        payload = getattr(self, "_payload_curvas_bombas_ultimo", None)
+        if payload is None:
+            try:
+                payload = self._construir_payload_curvas_bombas()
+                self._payload_curvas_bombas_ultimo = payload
+            except Exception as exc:
+                logger.warning("Não foi possível preparar os dados dos gráficos JS: %s", exc)
+                return
+        try:
+            self.curvas_bombas_channel.dados_atualizados.emit(payload)
+        except Exception as exc:
+            logger.debug("A página JS ainda não está pronta para receber curvas: %s", exc)
+
     def atualizar_graficos_curvas(self):
-        """
-        Atualiza TODOS os gráficos de SIMULAÇÃO com proteção contra erros numéricos.
-        """
-        # Pode ser chamado por um recálculo durante a inicialização. Nesse
-        # momento, ignoramos a atualização até que os gráficos sejam criados.
-        if not hasattr(self, "grafico_altura"):
-            logger.debug("Gráficos ainda não inicializados; atualização adiada.")
+        """Recalcula os dados e envia-os ao painel Chart.js, sem desenhar em Qt."""
+        if not hasattr(self, "curvas_bombas_channel"):
             return
         try:
-            # ==============================
-            # 1. PARÂMETROS DE ENTRADA SEGUROS
-            # ==============================
-            vazao_sistema_m3s = max(self.vazao, 1e-6) if hasattr(self, 'vazao') else 0.001
-            altura_manometrica_m = max(self.altura_manometrica, 0.1) if hasattr(self, 'altura_manometrica') else 1.0
-            altura_geometrica_m = max(self.altura_geometrica_val, 0.0) if hasattr(self, 'altura_geometrica_val') else 0.0
+            self._payload_curvas_bombas_ultimo = self._construir_payload_curvas_bombas()
+            self.publicar_curvas_bombas()
+        except Exception as exc:
+            logger.error("Erro ao preparar gráficos de bombas: %s", exc, exc_info=True)
+            self._payload_curvas_bombas_ultimo = {
+                "summary": {"bombas": 0, "associacoes": 0},
+                "charts": {key: {"datasets": [], "empty": "Falha ao preparar os dados do gráfico."}
+                           for key in ("altura", "potencia", "rendimento", "npsh", "serie", "paralelo")},
+                "warnings": [str(exc)], "empty_reason": "Não foi possível preparar as curvas. Consulte o registo técnico."
+            }
+            self.publicar_curvas_bombas()
 
-            # Limitar valores extremos que podem causar instabilidade
-            vazao_sistema_m3s = min(vazao_sistema_m3s, 100.0)  # Limite máximo de 100 m³/s
-            altura_manometrica_m = min(altura_manometrica_m, 500.0)  # Limite máximo de 500 m
-
-            # ==============================
-            # 2. GERAR PONTOS PARA O EIXO DA VAZÃO
-            # ==============================
-            q_max_m3s = vazao_sistema_m3s * 1.5
-            q_plot_m3s = np.linspace(1e-9, q_max_m3s, 200)
-
-            # ==============================
-            # 3. CÁLCULO DAS CURVAS
-            # ==============================
-            # A. Curva do Sistema (H = H_geom + K * Q²)
-            coef_perda = (altura_manometrica_m - altura_geometrica_m) / (vazao_sistema_m3s ** 2)
-            H_sistema_m = altura_geometrica_m + coef_perda * q_plot_m3s ** 2
-
-            # B. Curva da Bomba Simulada (Parábola H = H0 - A*Q²)
-            H0_bomba_m = altura_manometrica_m * 1.3  # Altura de shutoff (Q=0) um pouco acima
-            A_bomba = (H0_bomba_m - altura_manometrica_m) / (vazao_sistema_m3s ** 2)
-            H_bomba_m = np.clip(H0_bomba_m - A_bomba * q_plot_m3s ** 2, 0, None)
-
-            # C. Curva de Rendimento Simulada (η)
-            eta_max = 0.75 # Ponto de melhor eficiência
-            k_rendimento = (eta_max - 0.1) / (vazao_sistema_m3s ** 2)
-            eta_plot = np.clip(eta_max - k_rendimento * (q_plot_m3s - vazao_sistema_m3s)**2, 0.1, eta_max)
-
-            # D. Curva de Potência (P = ρ*g*Q*H / η)
-            self.rho = CP.PropsSI("D", "T", 293.15, "P", 101325, "Water")
-            self.peso_especifico = self.rho * g  # kg/m³ * m/s² = N/m³
-            potencia_plot_watt = (self.peso_especifico * q_plot_m3s * H_bomba_m) / eta_plot
-            
-            # E. Curva de NPSH Requerido (NPSHr) Simulada
-            npsh_min = 1.5 # m
-            npsh_max = 5.0 # m
-            npsh_plot_m = npsh_min + (npsh_max - npsh_min) * (q_plot_m3s / q_max_m3s)**2
-
-            # ==============================
-            # 4. PONTO DE OPERAÇÃO
-            # ==============================
-            q_op_m3s = vazao_sistema_m3s
-            h_op_m = altura_manometrica_m
-            p_op_watt = np.interp(q_op_m3s, q_plot_m3s, potencia_plot_watt)
-            eta_op = np.interp(q_op_m3s, q_plot_m3s, eta_plot)
-            npsh_op_m = np.interp(q_op_m3s, q_plot_m3s, npsh_plot_m)
-
-            # ==============================
-            # 5. CONVERSÕES DE UNIDADES PARA EXIBIÇÃO
-            # ==============================
-            u_q = self.caudal_box.currentText()
-            u_h = self.altura_box.currentText()
-            u_p = self.potencia_box.currentText()
-
-            q_plot_exibir = self.conversor.converter_vazao(q_plot_m3s, "m³/s", u_q)
-            H_bomba_exibir = self.conversor.converter_comprimento(H_bomba_m, "m", u_h)
-            H_sistema_exibir = self.conversor.converter_comprimento(H_sistema_m, "m", u_h)
-            potencia_exibir = self.conversor.converter_potencia(potencia_plot_watt, "watt", u_p)
-            rendimento_exibir = eta_plot * 100
-            npsh_exibir = self.conversor.converter_comprimento(npsh_plot_m, "m", u_h)
-
-            q_op_exibir = self.conversor.converter_vazao(q_op_m3s, "m³/s", u_q)
-            h_op_exibir = self.conversor.converter_comprimento(h_op_m, "m", u_h)
-            p_op_exibir = self.conversor.converter_potencia(p_op_watt, "watt", u_p)
-            eta_op_exibir = eta_op * 100
-            npsh_op_exibir = self.conversor.converter_comprimento(npsh_op_m, "m", u_h)
-
-            # ==============================
-            # 6. PLOTAGEM
-            # ============================== 
-            self.grafico_altura.plotar_dados(
-                tipo_gráfico="Altura",
-                curvas=[
-                    {"label": "Curva Bomba (Simulada)", "x": q_plot_exibir, "y": H_bomba_exibir},
-                ],
-                curva_sistema={
-                    "label": "Curva Sistema", "x": q_plot_exibir, "y": H_sistema_exibir,
-                },
-                ponto_operacao={"x": q_op_exibir, "y": h_op_exibir},
-                unidade_vazao=u_q, unidade_y=u_h, y_scale=1.0,
-                titulo="Altura vs. Vazão",
+    def _atualizar_graficos_pdf(self):
+        """Renderiza cópias estáticas apenas para o relatório PDF."""
+        payload = getattr(self, "_payload_curvas_bombas_ultimo", None) or self._construir_payload_curvas_bombas()
+        charts = payload.get("charts", {})
+        mapping = {
+            "altura": (self.grafico_altura, "H", 1.0, "m"),
+            "potencia": (self.grafico_potencia, "P", 1e-3, "kW"),
+            "rendimento": (self.grafico_rendimento, "eta", 1.0, "%"),
+            "npsh": (self.grafico_npsh, "npsh_r", 1.0, "m"),
+            "serie": (self.grafico_serie, "H", 1.0, "m"),
+            "paralelo": (self.grafico_paralelo, "H", 1.0, "m"),
+        }
+        for key, (grafico, kind, yscale, unit) in mapping.items():
+            datasets = charts.get(key, {}).get("datasets", [])
+            curvas = []
+            sistema = None
+            pontos = []
+            for dataset in datasets:
+                points = dataset.get("data", [])
+                # Chart.js recebe Q em m³/h, P em kW e eta em percentagem;
+                # reutilizar exactamente as mesmas unidades no PDF.
+                x = [float(point["x"]) for point in points]
+                y = [float(point["y"]) for point in points]
+                if dataset.get("kind") == "system":
+                    sistema = {"x": x, "y": y, "label": dataset.get("label", "Curva do sistema"),
+                               "cor": dataset.get("color", "#263746"), "linestyle": "--"}
+                elif dataset.get("kind") == "operation":
+                    if points:
+                        pontos.append({"x": x[0], "y": y[0], "label": dataset.get("label"),
+                                       "cor": dataset.get("color", "black"), "texto": dataset.get("label")})
+                else:
+                    curvas.append({"x": x, "y": y, "label": dataset.get("label"),
+                                   "cor": dataset.get("color", "#1769aa")})
+            if not curvas and sistema is None:
+                grafico.limpar()
+                continue
+            grafico.plotar_dados(
+                tipo_gráfico=kind, curvas=curvas or [], ponto_operacao=pontos or None,
+                curva_sistema=sistema, fator_vazao=1.0, unidade_vazao="m³/h",
+                unidade_y=unit, y_scale=1.0, titulo=f"AquaPump · {key.title()}"
             )
-
-            self.grafico_potencia.plotar_dados(
-                tipo_gráfico="Potência",
-                curvas=[
-                    {"label": "Potência Consumida", "x": q_plot_exibir, "y": potencia_exibir, "cor": "#2ca02c"},
-                ],
-                ponto_operacao={"x": q_op_exibir, "y": p_op_exibir},
-                unidade_vazao=u_q, unidade_y=u_p, y_scale=1.0,
-                titulo="Potência vs. Vazão",
-            )
-
-            self.grafico_rendimento.plotar_dados(
-                tipo_gráfico="Rendimento",
-                curvas=[
-                    {"label": "Rendimento", "x": q_plot_exibir, "y": rendimento_exibir, "cor": "#d62728"},
-                ],
-                ponto_operacao={"x": q_op_exibir, "y": eta_op_exibir},
-                unidade_vazao=u_q, unidade_y="%", y_scale=1.0,
-                titulo="Rendimento vs. Vazão",
-            )
-
-            # Plotagem do NPSH
-            self.grafico_npsh.plotar_dados(
-                tipo_gráfico="NPSH",
-                curvas=[
-                    {"label": "NPSH Requerido (Simulado)", "x": q_plot_exibir, "y": npsh_exibir, "cor": "#9467bd"},
-                ],
-                ponto_operacao={"x": q_op_exibir, "y": npsh_op_exibir},
-                unidade_vazao=u_q, unidade_y=u_h, y_scale=1.0,
-                titulo="NPSH Requerido vs. Vazão",
-            )
-
-        except Exception as e:
-            logger.error(f"Erro crítico ao atualizar gráficos: {e}", exc_info=True)
-            # Fallback: gráficos vazios em caso de erro
-            self._limpar_graficos_emergencia()
 
     def _limpar_graficos_emergencia(self):
         """Limpa todos os gráficos em caso de erro crítico."""
@@ -1105,14 +1692,21 @@ class MainWindow(FramelessWindow, Ui_AquaPump):
             }
 
             self.atualizar_graficos_curvas()
+            self._atualizar_graficos_pdf()
 
             self.relatorio_pdf.adicionar_titulos("Relatório do Sistema de Bombeamento")
             self.relatorio_pdf.adicionar_secao("Dados do Dimensionamento")
             self.relatorio_pdf.adicionar_conteudo(dados_relatorio)
             
-            # Adicionar gráficos
-            self.relatorio_pdf.adicionar_secao("Gráficos de Curvas da Bomba - Simulação")
-            self.relatorio_pdf.adicionar_grafico(self.grafico_altura.figure, self.grafico_potencia.figure, self.grafico_rendimento.figure)
+            # O PDF recebe cópias Matplotlib das curvas reais; a UI interactiva
+            # utiliza exclusivamente Chart.js dentro do WebEngine.
+            if getattr(self.gestor_bombas, "bombas", None):
+                self.relatorio_pdf.adicionar_secao("Curvas de fabricante e associação")
+                self.relatorio_pdf.adicionar_grafico(
+                    self.grafico_altura.figure,
+                    self.grafico_potencia.figure,
+                    self.grafico_rendimento.figure,
+                )
 
             self.relatorio_pdf.gravar_pdf()
             
